@@ -1,0 +1,131 @@
+---
+title: "Prerequisites"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+
+# Download and Install R, RStudio and RTools
+
+We recommend installing the latest version of R and RStudio. Windows users should also install RTools, which provides the toolchain needed to build some R packages from source.
+To do so, visit the links below:
+
+* R: <https://www.r-project.org/>
+* RStudio: <https://posit.co/download/rstudio-desktop>
+* RTools: <https://cran.r-project.org/bin/windows/Rtools/>
+
+If you are installing R and RStudio for the first time, useful suggestions can be found here <https://rstudio-education.github.io/hopr/starting.html>
+
+
+# R packages
+
+1. Install Quarto, which is an open-source scientific and technical publishing system built on Pandoc. To do so, please follow the following steps: (i) install Quarto CLI from <https://quarto.org/docs/get-started/> then (ii) install the latest released version of 
+\texttt{quarto} from CRAN
+
+```{r, eval=FALSE, echo=TRUE}
+install.packages("quarto")
+```
+
+2. Install the **stable version of INLA**, following carefully the instructions at the package webpage: <https://www.r-inla.org/download/> i.e.,
+
+```{r}
+#| eval: false
+#| echo: true
+#| warning: false  
+#| message: false
+#| results: hide
+
+install.packages(
+  "INLA",
+  repos = c(
+    getOption("repos"),
+    INLA = "https://inla.r-inla-download.org/R/stable"
+  ),
+  dep = TRUE
+)
+```
+
+3. Run the code below in R to install the main required R packages.
+Note that, during the module's labs, we will work with additional R packages that will be installed at the occurrence.
+
+```{r}
+#| eval: false
+#| echo: true
+#| warning: false  
+#| message: false
+#| results: hide
+
+install.packages("remotes")
+
+pkg_list = c("tidyverse","sf", "spData", "sp", "spdep" ,"terra", "stars", 
+             "geoR", "fields", "gstat", "tmap", "RColorBrewer", "mapview", 
+             "leaflet", "cowplot", "viridis", "imputeTS","patchwork", 
+             "GGally", "corrr", "SpatialEpi", "units", "stringr", 
+             "inlabru", "splancs" ,"fmesher", "usethis")
+
+remotes::install_cran(pkg_list)
+
+
+# Optional: helper package for summarising INLA outputs
+# This package is installed from GitHub, not CRAN.
+
+install.packages("devtools")
+
+devtools::install_github("oswaldosantos/INLAOutputs")
+
+```
+
+
+**Notes for Mac and Linux users:**
+
+Mac users: please install Xcode Command Line Tools. 
+
+Linux users: ensure you have system libraries for spatial data (GDAL, GEOS, PROJ) installed.
+
+
+4. Verify INLA installation
+
+```{r}
+#| eval: false
+#| echo: true
+#| warning: false  
+#| message: false
+#| results: hide
+
+library(INLA)
+
+set.seed(123)
+
+mod = inla(y ~ 1, data = data.frame(y = rnorm(10)))
+summary(mod)
+
+```
+
+
+
+# Optional resources 
+
+**If you need to refresh your R skills, here are a couple of good options:**
+
+ -	Modern Data Science with R. Benjamin S. Baumer, Daniel T. Kaplan, and Nicholas J. Horton. 2024 <https://mdsr-book.github.io/mdsr3e/>
+
+ -	Statistical Inference via Data Science. Chester Ismay and Albert Y. Kim. 2024 <https://moderndive.com/index.html>
+
+
+**Some good introductory books freely available online on Bayesian analysis:**
+
+ -	Bayes Rules!. An Introduction to Applied Bayesian Modeling. Alicia A. Johnson, Miles Q. Ott, Mine Dogucu. 2021 <https://www.bayesrulesbook.com/>
+
+ -	An Introduction to Bayesian Thinking. A Companion to the Statistics with R Course. Merlise Clyde, Mine Çetinkaya-Rundel, Colin Rundel, David Banks, Christine Chai, Lizzy Huang. 2022 <https://statswithr.github.io/book/>
+
+ - Probability and Bayesian Modeling. Jim Albert and Jingchen Hu. 2020 <https://bayesball.github.io/BOOK/probability-a-measurement-of-uncertainty.html>
+
+

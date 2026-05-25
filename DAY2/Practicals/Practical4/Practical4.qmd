@@ -1,0 +1,347 @@
+---
+title: "Practical 4: Spatial analysis of stillbirths and deprivation in England"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+# Introduction
+
+This practical uses the `StillBirths.csv` dataset to examine the spatial variation in stillbirths across Lower-tier Local Authorities (LADs) in England in 2015 and to assess an ecological association with deprivation as measured by the Index of Multiple Deprivation rank, 2015. A stillbirth is defined here as a baby born dead after 24 completed weeks of pregnancy.
+
+The **aim** is to explore the spatial distribution of stillbirths and fit a spatial model (implemented with INLA) to assess the role of deprivation, controlling for population at risk (live births).
+
+# Setup and required packages
+
+```{r}
+#| warning: false  
+#| message: false
+#| results: hide
+
+library(sf)
+library(sp)
+library(readr)
+library(dplyr)
+library(ggplot2)
+library(spdep)
+library(INLA)
+library(Hmisc)
+
+# Optional: nicer INLA output
+library(INLAOutputs)
+
+```
+
+# 1. Load the data
+
+You should make sure to have the following files in your working directory:
+- `StillBirths.csv` (the provided data file)
+- The shapefile set for LAD boundaries: files starting with `LTLA_2017_ENGLAND` (e.g. `.shp`, `.dbf`, `.shx`, etc.)
+
+Start by loading the data and the shapefile.
+
+```{r load-data}
+# Load the CSV
+still = read_csv('StillBirths.csv')
+
+# Quick peek (solution)
+head(still)
+summary(still)
+
+# Read the shapefile (assumes the shapefile is named like LTLA_2017_ENGLAND.shp)
+# If your shapefile has a different name, update the path accordingly.
+lad_shp = st_read('LTLA_2017_ENGLAND.shp')
+
+# Check column names in shapefile; we need LAD17CD and LAD17NM
+names(lad_shp)
+
+```
+
+# 2. Prepare and join data
+
+- We should then prepare the data joining the geographical information from the shapefile to the stillbirth data set. 
+
+- Then, we create a new variable which has the quintiles of the index of deprivation (IMD). Note that the IMD variable is interpreted as follows: lower rank = higher deprivation, so for instance the LAD with IMD = 1  is the most deprived in the country. 
+
+```{r prepare-join}
+# Ensure code fields are the same type
+still = still %>%
+  rename(LAD17CD = `LAD17CD`,
+         Live_births = `Live births`,
+         Stillbirths = `Stillbirths`,
+         IMD_rank = `IMD - Rank of average score`)
+
+# Some templates use slightly different column names; adjust if necessary.
+
+# Join to shapefile by LAD17CD
+lad_shp2 = lad_shp %>%
+  left_join(still, by = 'LAD17CD')
+
+# Check for missing merges
+sum(is.na(lad_shp2$Stillbirths))
+if(any(is.na(lad_shp2$Stillbirths))){
+  warning('Some LADs have missing stillbirth data after join — check codes and files')
+}
+
+# Create numeric index for INLA (matching spatial order)
+lad_shp2 = lad_shp2 %>%
+  mutate(LAD_idx = 1:n())
+
+# Create a small dataframe for INLA that contains the variables in analysis order
+analysis_df = lad_shp2 %>%
+  st_set_geometry(NULL) %>%
+  select(LAD_idx, LAD17CD, LAD17NM, Live_births, Stillbirths, IMD_rank)
+
+analysis_df$IMD_rank_cat = cut2(analysis_df$IMD_rank,g=5)
+levels(analysis_df$IMD_rank_cat) = c("1", "2","3","4","5")
+
+head(analysis_df)
+```
+
+# 3. Exploratory analysis
+
+- We perform now some exploratory analyses on the data
+
+```{r exploratory}
+
+# Overall stillbirth rate per 1000 live births
+analysis_df = analysis_df %>%
+  mutate(rate_per_1000 = 1000 * Stillbirths / Live_births)
+
+summary(analysis_df$rate_per_1000)
+
+# Quick histogram
+ggplot(analysis_df, aes(x = rate_per_1000)) +
+  geom_histogram(bins = 40) +
+  labs(x = 'Stillbirths per 1000 live births', y = 'Count of LADs')
+
+# Choropleth map of stillbirth rate
+lad_shp2 = lad_shp2 %>%
+  left_join(analysis_df %>% select(LAD17CD, rate_per_1000), by = 'LAD17CD')
+
+ggplot(lad_shp2) +
+  geom_sf(
+    aes(fill = rate_per_1000),
+    color = "grey80",
+    linewidth = 0.05
+  ) +
+  scale_fill_viridis_c(
+    name = "Rate per 1000"
+  ) +
+  labs(
+    title = "Stillbirth rate per 1000 live births (2015)"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.position = "right"
+  )
+
+
+# Scatter of IMD vs rate
+ggplot(analysis_df, aes(x = as.numeric(IMD_rank), y = rate_per_1000)) +
+  geom_point() +
+  geom_smooth(method = 'loess') +
+  labs(x = 'IMD rank (1 = most deprived)', y = 'Stillbirths per 1000')
+
+# Boxplot of sillbirth rates for IMD quintiles
+ggplot(analysis_df, aes(x=IMD_rank_cat, y=rate_per_1000)) + 
+    geom_boxplot()
+
+```
+
+# 4. Create adjacency (graph) for INLA
+
+- Now we create the adjacency matrix to be passed to INLA to perform a spatial analysis. Note that we have the Isle of Wight which is disconnected from the rest of the country so we have 0 neighbors. We can manually add the nearest neighbor using the procedure below
+
+```{r adjacency}
+# Build neighbours from polygons
+nb = poly2nb(lad_shp2, row.names = lad_shp2$LAD17CD, queen = TRUE)
+
+# Note that you get a warning as there is an Island (Isle of Wight) which has no neighbors. We can manually add the nearest neighbor using
+
+# Identify isolated areas
+isolated = which(card(nb) == 0)
+
+# Connect Isle of Wight to its nearest neighbour by centroid distance
+coords = st_coordinates(st_centroid(lad_shp))
+
+for (i in isolated) {
+  dist_i = spDistsN1(as.matrix(coords), coords[i, ], longlat = FALSE)
+  nearest = which.min(dist_i[-i])
+  nb[[i]] = nearest
+# Also need to add the Isle of Wight as neighbor to "nearest" to preserve symmetry
+  nb[[nearest]] = c(nb[[nearest]],isolated)
+}
+
+# quick check
+summary(nb)
+
+# Save in INLA format
+nb2INLA("england.graph", nb)
+
+# Read the graph into INLA
+g = inla.read.graph('england.graph')
+
+```
+
+# 5. Fit a the model with INLA
+
+- We fit a Binomial model with the number of stillbirths as the response and the live births as the number of Trials. We include the quintiles of IMD as a predictor (fixed effect) and a spatial random effect modelled with BYM2 prior. We include the WAIC as we will compare this model with a simpler one later.
+
+```{r fit-bym2}
+# Prepare data for INLA
+inla_data = analysis_df %>%
+  mutate(obs = Stillbirths,
+         off = log(Live_births),
+         LAD_idx = LAD_idx)
+
+# BYM2 requires a f(..., model='bym2', graph = g)
+formula_bym2 = obs ~ as.factor(IMD_rank_cat) + f(LAD_idx, model = 'bym2', graph = "england.graph")
+
+
+res_bym2 = inla(formula_bym2,
+                 family = 'binomial',
+                 data = inla_data,
+                 Ntrials = Live_births, 
+                 control.predictor = list(compute = TRUE),
+                 control.compute = list(waic = TRUE))
+
+# Model summary (solution)
+res_bym2$summary.fixed
+
+FixedEffects(res_bym2) 
+
+res_bym2$waic$waic
+
+```
+
+The binomial model estimates the probability of stillbirth in each LAD, while regression coefficients are interpreted on the odds-ratio scale because of the logit link.
+
+The fixed effect summary (`res_bym2$summary.fixed`) shows the estimated association between IMD and the stillbirth rate. The reference category (most deprived quintile) has the highest stillbirth rates.
+
+
+- Now, we extract and map spatial random effects, which represents residual spatial variation in the log-odds of stillbirth, after accounting for deprivation.
+
+**Posterior mean of the spatial random effect (BYM2)**
+```{r}
+#| warning: false  
+#| message: false
+
+# Extract BYM2 structured + unstructured components 
+# INLA returns a single effect 'LAD_idx' with two components when BYM2 is used; 
+# we extract the marginal posterior mean of the spatial effect
+sp_effect_mean = res_bym2$summary.random$LAD_idx$mean[1:325]
+
+# Attach back to shapefile (note ordering must match LAD_idx)
+lad_shp2$spatial_effect_mean = sp_effect_mean
+
+# Map the spatial effect 
+ggplot(lad_shp2) +
+  geom_sf(
+    aes(fill = spatial_effect_mean),
+    color = NA
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = "Posterior mean"
+  ) +
+  labs(
+    title = "Posterior mean of spatial effect (BYM2)"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.position = "right"
+  )
+
+```
+The mapped spatial random effect is expressed on the log-odds scale. Negative values should not be interpreted as negative risk. Instead, they indicate areas where the residual stillbirth risk is lower than expected after accounting for deprivation, whereas positive values indicate areas where the residual risk is higher than expected. A value close to zero suggests little residual spatial variation beyond that explained by deprivation.
+
+
+- We also calculate and map the posterior probability of increased risk. The exceedance probability map shows the posterior probability that the residual spatial effect is above zero, corresponding to areas with higher-than-expected stillbirth risk after accounting for deprivation.
+
+**Exceedance probability map**
+```{r map-pp}
+#| warning: false  
+#| message: false
+
+# Exceedance probability
+re = res_bym2$marginals.random$LAD_idx[1:nrow(lad_shp2)]
+
+lad_shp2$exc_prob = sapply(re, function(x) {
+  1 - inla.pmarginal(0, x)
+})
+
+lad_shp2$exc_prob_cat = cut(
+  lad_shp2$exc_prob,
+  breaks = c(0, 0.2, 0.8, 1),
+  include.lowest = TRUE,
+  labels = c("<0.20", "0.20–0.80", ">0.80")
+)
+
+ggplot(lad_shp2) +
+  geom_sf(
+    aes(fill = exc_prob_cat),
+    color = NA
+  ) +
+  scale_fill_manual(
+    values = c(
+      "<0.20" = "grey85",
+      "0.20–0.80" = "gold",
+      ">0.80" = "firebrick"
+    ),
+    name = "Exceedance probability",
+    drop = FALSE
+  ) +
+  labs(
+    title = "Posterior probability of increased residual risk"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.position = "right"
+  )
+
+```
+
+- Finally, we fit a model without the spatial random effect (just IMD + intercept) and we compare WAIC of this model with the one obtained including a random effect modelled with a BYM2 model
+
+```{r fit-covonly}
+# Prepare data for INLA
+formula_cov_only = obs ~ as.factor(IMD_rank_cat)
+
+
+res_cov_only = inla(formula_cov_only,
+                 family = 'binomial',
+                 data = inla_data,
+                 Ntrials = Live_births, 
+                 control.predictor = list(compute = TRUE),
+                 control.compute = list(waic = TRUE))
+
+# Model summary 
+res_cov_only$summary.fixed
+
+FixedEffects(res_cov_only) 
+
+res_cov_only$waic$waic
+
+```
+
+- Comparing the model with the spatial random effects and the one which includes only the covariates it is clear that the first is better supported by the data. This is also visible from the map of the random effects and from the posterior probability map.

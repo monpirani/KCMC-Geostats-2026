@@ -1,0 +1,275 @@
+---
+title: "Practical 2: Ozone and Cardiovascular mortality in London"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+In short-term air pollution epidemiology, the goal is to quantify the association between day-to-day fluctuations in ambient air pollution and corresponding day-to-day changes in health outcomes, such as mortality or hospital admissions. This is typically achieved through time-series regression analysis applied to daily data from a specific city or region.
+
+The aim of this practical is to explore the **short-term association** between ozone ($O_{3}$) and daily cardiovascular mortality (CVD) in London during the period 2011–2012.
+
+The data set includes the following variables:
+
+-   `DATE`: Daily date for 1st January 2011 to 31st December 2012
+
+-   `CVD`: Daily counts of cardiovascular deaths from the UK Office for National Statistics (ICD-10, Chapter I);
+
+-   `O3`: Daily ozone concentrations measured in $\mu g / m^3$, measured at the North Kensington background monitoring station;
+
+-   `RHUM`: Relative humidity in $%$
+
+-   `TEMP`: mean temperature measured in $^\circ C$
+
+The unit of analysis is the **day**.
+
+## Required Packages
+
+```{r}
+#| eval: true
+#| echo: true
+#| message: false
+#| warning: false
+
+library(dplyr)
+library(lubridate)
+library(INLA)
+library(ggplot2)
+library(imputeTS)
+library(viridis)
+
+# Optional: nicer INLA output
+library(INLAOutputs)
+
+```
+
+## Data Preparation and descriptive analysis
+
+The first step of the analysis consists in loading the data and getting to know these data through descriptive analyses.
+
+```{r}
+#| message: false 
+
+# Load in data
+data = read.csv(file = "MYDATA.csv", header=TRUE) 
+
+head(data)
+summary(data)
+```
+
+-   Checking the data, we can see that there are missing values in ozone measurements. Also, we see that the variable DATE has a character class.
+
+-   We convert DATE to a date format and we create a time index $t \in \{1,2,...,731\}$
+
+```{r}
+#| message: false   
+
+# Convert DATE to proper date format
+#data$DATE = as.Date(data$DATE, format = "%d-%b-%y")
+data$DATE = dmy(data$DATE)
+
+class(data$DATE)
+head(data$DATE)
+range(data$DATE)
+
+# Create time index
+data$ID_DAY = 1:nrow(data)
+```
+
+-   We then impute the missing data for ozone using the package \texttt{imputeTS}, which offers several different imputation algorithms for time series. Here, we simply use a linear interpolation technique:
+
+```{r}
+# Impute missing ozone values
+data$O3_imputed = na_interpolation(data$O3, option = "linear")
+
+ggplot_na_imputations(data$O3, data$O3_imputed, 
+                      title = "Imputation of missing values for ozone")
+```
+
+-   Now we plot the time series of CVD mortality and ozone:
+
+```{r}
+ggplot(data, aes(x = DATE)) +
+  geom_line(aes(y = CVD, color = "Daily CVD Deaths"), linewidth = 0.8) +
+  geom_line(aes(y = O3_imputed * 0.6, color = "Ozone"), # 0.6 is simply a scaling factor for visualisation purposes
+            linewidth = 0.7, alpha = 0.85) +
+  scale_y_continuous(
+    name = "Cardiovascular Deaths",
+    sec.axis = sec_axis(~ . / 0.6, name = "Ozone concentration")
+  ) +
+  scale_color_manual(values = c("Daily CVD Deaths" = "#e63946", 
+                                "Ozone" = "#1d3557")) +
+  labs(title = "Daily CVD Deaths and Ozone Levels - London",
+       subtitle = "Period: 1 January 2011 – 31 December 2012",
+       x = "Date", color = "Variable") +
+  theme_minimal() +
+  theme(legend.position = "top",
+        plot.title = element_text(face = "bold"))
+
+# Note: we multiply Ozone by 0.6 only for visualisation purposes.
+# Ozone concentrations are much larger than death counts,
+# so we scale it to make the two lines visually comparable on the same plot.
+```
+
+## Bayesian regression model with INLA
+
+The next step is to develop a regression model to analyse whether some of the short-term variation in the outcome can be explained by changes in the main exposure. In our practical, we investigate whether daily changes in the number of deaths for CVD are explained in part by changes in the levels of ozone. The regression approach that we use, also allows us to control for potential confounding variables.
+
+Because the outcome variable here is a count (the number of deaths for CVD each day), the typical data distribution (observation model) of choice is Poisson regression.
+
+We first run a model for CVD and ozone exposure, without controlling for potential confounders.
+
+```{r}
+# Model 1: naive model
+f1 = CVD ~ 1 + O3_imputed
+
+# run a simple model
+model1 = inla(formula = f1, 
+                family = "poisson",
+                data = data,
+                control.compute = list(config = TRUE, waic = T, 
+                                   return.marginals.predictor=TRUE),
+                control.fixed = list(prec.intercept = 0.001,
+                                 prec = 0.01))
+
+summary(model1) 
+FixedEffects(model1) 
+```
+
+### Adjusting the analysis for seasonality and long-term trends
+
+The daily health outcome is likely to be influenced by seasonal patterns and long-term trends, so iin time series regression models, we typically control for these patterns in order to effectively separate them out from the short-term associations between exposure and outcome. There are a number of ways to achieve this; here we reply in the flexible temporal process given by the random walk process of order 1.
+
+```{r}
+# Model 2: Adjusted for long-term trend and seasonality
+
+# Specify hyperprior for RW1
+hyper_rw = list(prec = list(prior = "pc.prec", param = c(1, 0.05))) # Pr(sd>1) = 0.05 for RW1
+
+# Grouped temperature (non-linear effect)
+data$TEMP_groups = inla.group(data$TEMP, n = 8, method = "quantile") 
+
+f2 = CVD ~ 1 + O3_imputed + f(ID_DAY, model = "rw1",  constr = TRUE, scale.model = TRUE,  hyper = hyper_rw)  + f(TEMP_groups, model = "rw1", constr = TRUE, scale.model = TRUE, hyper = hyper_rw) 
+
+# run the model
+model2 = inla(formula = f2, 
+                family = "poisson",
+                data = data,
+                control.compute = list(config = TRUE, waic = T, 
+                                   return.marginals.predictor=TRUE),
+                control.fixed = list(prec.intercept = 0.001,
+                                 prec = 0.01))
+
+summary(model2) 
+
+# model2$summary.fixed     # check fixed effects
+# model2$summary.hyperpar  # check hyperparameters
+
+FixedEffects(model2)     # effect of ozone on natural scale
+
+```
+
+**Note**: With only two years of data, modelling a flexible non-linear effect of temperature is difficult. This is reflected in the very high precision (low variance) of the random walk for temperature, indicating that the estimated effect is almost flat.
+
+
+### Adjusting for other potential confounders
+
+Other potential confounders of the association between CVD mortality and ozone might include further meteorological variables such as relative humidity (included in this data set), other pollutants and variables capturing holiday and day of the week. In the next time series regression model, we control also for relative humidity (RHUM) and day of the week
+
+```{r}
+#Model 3: Fully adjusted
+
+# Create day of the week (important confounder)
+data$dow = wday(data$DATE, label = TRUE, week_start = 1)
+
+# Day of the week grouped
+data$weekend = ifelse(wday(data$DATE) %in% c(6, 7), "Weekend", "Weekday")
+data$weekend = factor(data$weekend, levels = c("Weekday", "Weekend"))
+
+
+f3 = CVD ~ 1 + O3_imputed + f(ID_DAY, model = "rw1",  constr = TRUE, scale.model = TRUE,  hyper = hyper_rw)  + f(TEMP_groups, model = "rw1", constr = TRUE, scale.model = TRUE, hyper = hyper_rw) + RHUM + weekend
+
+# run the model
+model3 = inla(formula = f3, 
+                family = "poisson",
+                data = data,
+                control.compute = list(config = TRUE, waic = T,
+                                   return.marginals.predictor=TRUE),
+                control.fixed = list(prec.intercept = 0.001,
+                                 prec = 0.01))
+
+summary(model3) 
+FixedEffects(model3) 
+```
+
+### Model comparison
+
+```{r results}
+#| echo: false 
+
+# Model comparison
+cat("WAIC Comparison:\n")
+cat("Model 1 (Naive model):", model1$waic$waic, "\n")
+cat("Model 2 (+ Trend + Temp):", model2$waic$waic, "\n")
+cat("Model 3 (Fully adjusted):", model3$waic$waic, "\n\n")
+
+```
+
+### Main findings
+
+-   **Model comparison**: The model with the best predictive performance (lowest WAIC) is **Model 2**, which adjusts for long-term trends and non-linear effects of temperature (seasonality). Adding relative humidity and the weekend indicator (Model 3) slightly worsens the WAIC, suggesting that these additional variables do not improve the model enough to justify their inclusion.
+
+- **Ozone effect**: Since we are using a Poisson regression model (with log link), the coefficients represent the **log-rate ratio**. Exponentiating them gives the **Incidence Rate Ratios (IRR)**, which are easier to interpret (note that by using the R package \texttt{INLAOutputs} we can easily get the results on the natural scale).
+After adjusting for long-term temporal trends and temperature, we found weak evidence of a positive short-term association between ozone and cardiovascular mortality. Specifically, each 1 $\mu g / m^3$  increase in daily ozone concentration was associated with an IRR of 1.001 (95\% Credible Interval (CI): 1.000 – 1.002).
+Since the 95\% Credible Interval includes the null value of 1, we cannot conclude that there is a statistically credible short-term effect of ozone on CVD mortality in this dataset.
+
+
+
+### Delayed effects and lags
+
+In air pollution epidemiology, the effect of a pollutant on health is often not immediate. Ozone can affect cardiovascular mortality with a delay of 0 to several days.
+
+In this practical we have focused on the **same-day effect** (lag 0) to keep the analysis simple. In a more complete study, researchers usually investigate different lags and  cumulative effects using Distributed Lag Nonlinear Models (DLNM).
+
+
+**Optional exercise:**
+
+Create lagged ozone variables (`O3_lag1`, `O3_lag2`, until `O3_lag6`) and compare the results from these models.
+For example, to evaluate the association between CVD mortality and ozone lagged of 1 day, you could proceed as follows:
+
+```{r}
+# Create lagged variables
+data$O3_lag1 = dplyr::lag(data$O3_imputed, n = 1)
+data$TEMP_lag1 = dplyr::lag(data$TEMP, n = 1)
+
+# Create grouped temperature for the lagged version
+data$TEMP_group_lag1 = inla.group(data$TEMP_lag1, n = 8, method = "quantile")
+
+# Remove first row (contains NA in lagged variables)
+data_lag1 = data[-1, ]
+data_lag1$ID_DAY = 1:nrow(data_lag1)
+
+# Model with lag 1
+f_lag1 = CVD ~ 1 + O3_lag1 + 
+           f(ID_DAY, model = "rw1", hyper = hyper_rw, scale.model = TRUE) +
+           f(TEMP_group_lag1, model = "rw1", hyper = hyper_rw, scale.model = TRUE)
+
+model_lag1 = inla(f_lag1, 
+                   family = "poisson", 
+                   data = data_lag1,
+                   control.compute = list(config = TRUE, waic = T,
+                                   return.marginals.predictor=TRUE),
+                   control.fixed = list(prec.intercept = 0.001, prec = 0.01))
+ 
+model_lag1$summary.fixed
+
+```
+
+
